@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Finger Fencing — Neon Arena</title>
+  <style>
+    html,body{margin:0;background:#06070b;height:100%}
+    #stage{position:relative;width:960px;height:560px;margin:20px auto;
+      border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,.55);
+      overflow:hidden;border:1px solid #151824}
+    video{display:none} /* Hide camera feed to prevent ghosting */
+    canvas{position:absolute;inset:0}
+    #ui{position:absolute;left:14px;top:12px;color:#eaf6ff;
+      font:14px/1.5 system-ui,Segoe UI,Arial;text-shadow:0 1px 2px #0009}
+    #ui .tag{display:inline-block;margin-right:6px;background:#101523b3;
+      border:1px solid #2c3560;padding:2px 10px;border-radius:999px}
+    #hud{position:absolute;right:14px;top:12px;background:#0b0f1ab3;
+      border:1px solid #243056;color:#cfe8ff;padding:8px 10px;
+      border-radius:10px;font:13px/1.5 system-ui;text-shadow:0 1px 2px #0009}
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils"></script>
+</head>
+<body>
+  <div id="stage">
+    <video id="video" playsinline></video>
+    <canvas id="game"></canvas>
+
+    <div id="ui">
+      <span class="tag">Index finger left/right = Move</span>
+      <span class="tag">Pinch = Thrust</span>
+      <div id="score">You 0 : 0 AI</div>
+      <div id="status"></div>
+    </div>
+
+    <div id="hud">
+      Neon Arena<br/>Keep distance & strike precisely!
+    </div>
+  </div>
+
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+
+    // Resize canvas when window size changes
+    function resize(){
+      const r = document.getElementById('stage').getBoundingClientRect();
+      canvas.width = r.width; canvas.height = r.height;
+    }
+    resize(); addEventListener('resize', resize);
+
+    // ====== Game state ======
+    const state = {
+      me: { x:160, y:420, thrust:false, cool:0, score:0 },
+      ai: { x:800, y:420, thrust:false, cool:0, score:0, block:false, t:0 },
+      pinch: 0.06,
+      bgTime: 0
+    };
+
+    let finger=null, wantThrust=false;
+
+    // ====== MediaPipe Hands setup ======
+    const hands = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
+    hands.setOptions({
+      maxNumHands:1,
+      modelComplexity:1,
+      minDetectionConfidence:0.6,
+      minTrackingConfidence:0.6
+    });
+    hands.onResults(res=>{
+      if(!res.multiHandLandmarks?.length){ finger=null; wantThrust=false; return; }
+      const lm = res.multiHandLandmarks[0];
+      const tip = lm[8], thumb = lm[4];
+      finger = { x: tip.x, y: tip.y };
+      wantThrust = Math.hypot(tip.x-thumb.x, tip.y-thumb.y) < state.pinch;
+    });
+
+    const camera = new Camera(video, {
+      onFrame: async () => { await hands.send({ image: video }); },
+      width: 960, height: 560
+    });
+    camera.start();
+
+    // ====== Utility functions ======
+    const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+    const lerp =(a,b,t)=>a+(b-a)*t;
+
+    // ====== Collision detection ======
+    function swordTip(p,isMe){
+      const thrust = p.thrust ? 26 : 0;
+      const len = 115 + thrust;
+      return isMe
+        ? { x: p.x + len, y: p.y - 48 }
+        : { x: p.x - len, y: p.y - 48 };
+    }
+    function hitbox(p){ return { x: p.x-28, y: p.y-92, w: 56, h: 70 }; }
+    function pointInRect(pt, r){ return pt.x>=r.x && pt.x<=r.x+r.w && pt.y>=r.y && pt.y<=r.y+r.h }
+
+    // ====== Basic AI behavior ======
+    function aiThink(dt){
+      const ai = state.ai, me = state.me, w = canvas.width;
+      ai.t += dt;
+
+      // Maintain distance from player
+      const target = clamp(me.x + 280, w*0.45, w-80);
+      ai.x += (target - ai.x)*0.006*dt;
+
+      // Block if player is thrusting
+      ai.block = me.thrust && ai.cool<=0;
+
+      // Random counterattack if close enough
+      const close = Math.abs(ai.x - me.x) < 330;
+      if (close && !me.thrust && ai.cool<=0 && Math.random()<0.0026*dt){
+        ai.thrust = true; ai.cool = 620;
+      }
+      ai.cool = Math.max(0, ai.cool - dt);
+      if (ai.cool < 310) ai.thrust = false;
+    }
+
+    // ====== Background: neon gradient + perspective grid + floating particles ======
+    const particles = Array.from({length: 40}, () => ({
+      x: Math.random(), y: Math.random(), s: Math.random()*1.2+0.3, v: Math.random()*0.04+0.02
+    }));
+
+    function drawNeonBackground(dt){
+      const w=canvas.width, h=canvas.height;
+      state.bgTime += dt;
+
+      // 1) Radial glow gradient
+      const cx = w*0.5, cy = h*0.65;
+      const grd = ctx.createRadialGradient(cx, cy, 40, cx, cy, Math.max(w,h)*0.75);
+      const pulse = 0.5 + 0.5*Math.sin(state.bgTime*0.002);
+      grd.addColorStop(0, `rgba(34,212,255,${0.35+0.25*pulse})`);
+      grd.addColorStop(0.35, `rgba(115,76,255,0.18)`);
+      grd.addColorStop(1, '#05060a');
+      ctx.fillStyle = grd;
+      ctx.fillRect(0,0,w,h);
+
+      // 2) Perspective grid
+      ctx.save();
+      ctx.translate(w/2, h*0.88);
+      ctx.strokeStyle = 'rgba(80,130,255,0.20)';
+      ctx.lineWidth = 1;
+
+      const depth = 800;
+      const rows = 18;
+      for (let i=1;i<=rows;i++){
+        const z = i/rows;
+        const y = - Math.pow(z, 1.08) * depth * 0.18;
+        const span = w * (0.08 + z*1.2);
+        ctx.beginPath();
+        ctx.moveTo(-span, y);
+        ctx.lineTo( span, y);
+        ctx.stroke();
+      }
+      const cols = 15;
+      for (let c=-cols;c<=cols;c++){
+        const x = c * 40;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x*6, -depth*0.18);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // 3) Floating glowing particles
+      particles.forEach(p=>{
+        p.y -= p.v*dt/1000;
+        if (p.y < -0.05) { p.y = 1.05; p.x = Math.random(); }
+        const px = p.x * w;
+        const py = p.y * h;
+        ctx.shadowColor = 'rgba(120,200,255,0.9)';
+        ctx.shadowBlur = 12*p.s;
+        ctx.fillStyle = 'rgba(180,230,255,0.85)';
+        ctx.beginPath();
+        ctx.arc(px, py, 1.5*p.s, 0, Math.PI*2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+      });
+
+      // 4) Vignette (dark edges)
+      const vign = ctx.createRadialGradient(w/2, h*0.65, Math.min(w,h)*0.4, w/2, h*0.65, Math.max(w,h)*0.9);
+      vign.addColorStop(0, 'rgba(0,0,0,0)');
+      vign.addColorStop(1, 'rgba(0,0,0,0.55)');
+      ctx.fillStyle = vign;
+      ctx.fillRect(0,0,w,h);
+    }
+
+    // ====== Draw player & AI (stylized fencers) ======
+    function drawFencer(p, isMe){
+      const suit = isMe ? '#7ee3ff' : '#c6a8ff';
+      const stroke = 'rgba(22,28,48,.9)';
+      ctx.save();
+      ctx.shadowColor = isMe ? 'rgba(80,220,255,.55)' : 'rgba(160,120,255,.55)';
+      ctx.shadowBlur = 18;
+
+      // Torso
+      ctx.fillStyle = suit;
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = 2.2;
+      roundRect(p.x-18, p.y-82, 36, 48, 8, true, true);
+
+      // Helmet
+      ctx.beginPath();
+      ctx.ellipse(p.x, p.y-108, 18, 22, 0, 0, Math.PI*2);
+      ctx.fill(); ctx.stroke();
+
+      // Mask (dark visor + grill lines)
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(p.x, p.y-108, 14, 18, 0, 0, Math.PI*2);
+      ctx.clip();
+      const g = ctx.createLinearGradient(p.x-14, p.y-126, p.x+14, p.y-90);
+      g.addColorStop(0, '#0a0f1a'); g.addColorStop(1, '#111a2a');
+      ctx.fillStyle = g;
+      ctx.fillRect(p.x-14, p.y-126, 28, 36);
+      ctx.strokeStyle = 'rgba(255,255,255,.08)';
+      ctx.lineWidth = 1;
+      for (let i=-12;i<=12;i+=4){ ctx.beginPath(); ctx.moveTo(p.x-14, p.y-108+i); ctx.lineTo(p.x+14, p.y-108+i); ctx.stroke(); }
+      ctx.restore();
+
+      // Legs
+      ctx.beginPath();
+      ctx.moveTo(p.x-6, p.y-34); ctx.lineTo(p.x-16, p.y+22);
+      ctx.moveTo(p.x+6, p.y-34); ctx.lineTo(p.x+18, p.y+22);
+      ctx.stroke();
+
+      // Arm (holding the sword)
+      const armY = p.y-62;
+      const armX = isMe ? p.x+8 : p.x-8;
+      ctx.beginPath(); ctx.moveTo(p.x, armY); ctx.lineTo(armX, armY-4); ctx.stroke();
+
+      // Sword guard
+      const guardR = 8;
+      const guardX = isMe ? armX+12 : armX-12;
+      const guardY = armY-6;
+      ctx.fillStyle = isMe ? '#b7f3ff' : '#e6dbff';
+      ctx.beginPath(); ctx.arc(guardX, guardY, guardR, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+
+      // Sword blade
+      ctx.strokeStyle = '#e8ecf7';
+      ctx.lineWidth = 3;
+      ctx.shadowBlur = 14;
+      const tip = swordTip(p, isMe);
+      ctx.beginPath();
+      ctx.moveTo(guardX, guardY);
+      ctx.lineTo(tip.x, tip.y);
+      ctx.stroke();
+
+      // Sword tip
+      ctx.fillStyle = '#ffc2c2';
+      ctx.beginPath(); ctx.arc(tip.x, tip.y, 4, 0, Math.PI*2); ctx.fill();
+
+      // Valid hit zone (chest box)
+      const hb = hitbox(p);
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(255,255,255,.22)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(hb.x, hb.y, hb.w, hb.h);
+
+      // AI blocking indicator
+      if (!isMe && state.ai.block){
+        ctx.fillStyle = 'rgba(170,150,255,.28)';
+        ctx.fillRect(hb.x-6, hb.y-6, hb.w+12, hb.h+12);
+      }
+
+      ctx.restore();
+    }
+
+    // Rounded rectangle helper
+    function roundRect(x, y, w, h, r, fill, stroke){
+      if (w < 2*r) r = w/2; if (h < 2*r) r = h/2;
+      ctx.beginPath();
+      ctx.moveTo(x+r, y);
+      ctx.arcTo(x+w, y, x+w, y+h, r);
+      ctx.arcTo(x+w, y+h, x, y+h, r);
+      ctx.arcTo(x, y+h, x, y, r);
+      ctx.arcTo(x, y, x+w, y, r);
+      if (fill) ctx.fill();
+      if (stroke) ctx.stroke();
+    }
+
+    // ====== Main game loop ======
+    let last = performance.now();
+    requestAnimationFrame(function loop(now){
+      const dt = now - last; last = now;
+      update(dt); render(dt);
+      requestAnimationFrame(loop);
+    });
+
+    function update(dt){
+      const {me, ai} = state;
+      const w = canvas.width;
+
+      // Map finger x position to player movement
+      if (finger){
+        const targetX = clamp((1 - finger.x) * w, 70, w-70);
+        me.x = lerp(me.x, targetX, 0.22);
+      }
+
+      // Player thrust control (pinch gesture)
+      if (wantThrust && me.cool<=0){ me.thrust=true; me.cool=600; }
+      me.cool = Math.max(0, me.cool - dt);
+      if (me.cool < 300) me.thrust = false;
+
+      aiThink(dt);
+
+      // Hit detection
+      const tipMe = swordTip(me,true), boxAI = hitbox(ai);
+      if (pointInRect(tipMe, boxAI)){
+        if (!ai.block){ me.score++; settle('Hit!'); } else setStatus('Blocked');
+      }
+      const tipAI = swordTip(ai,false), boxMe = hitbox(me);
+      if (pointInRect(tipAI, boxMe)){
+        ai.score++; settle('You got hit');
+      }
+
+      document.getElementById('score').textContent = `You ${me.score} : ${ai.score} AI`;
+    }
+
+    function settle(msg){
+      state.me.cool = 520; state.ai.cool = 520;
+      state.me.thrust = false; state.ai.thrust = false;
+      setStatus(msg);
+    }
+
+    function setStatus(t){
+      const el = document.getElementById('status');
+      el.textContent = t;
+      clearTimeout(setStatus._t);
+      setStatus._t = setTimeout(()=>{ el.textContent=''; }, 2000);
+    }
+
+    // ====== Render everything ======
+    function render(dt){
+      const w=canvas.width,h=canvas.height;
+      drawNeonBackground(dt);
+      ctx.strokeStyle='rgba(90,130,255,.35)';
+      ctx.lineWidth=3;
+      ctx.beginPath(); ctx.moveTo(30,440); ctx.lineTo(w-30,440); ctx.stroke();
+
+      drawFencer(state.me,true);
+      drawFencer(state.ai,false);
+    }
+  </script>
+</body>
+</html>
+
